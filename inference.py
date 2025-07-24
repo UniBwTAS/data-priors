@@ -12,8 +12,6 @@ from utils import Plotter, ColorMap
 from pathlib import Path
 from accelerate import Accelerator
 import gc
-from PIL import Image
-from matplotlib import pyplot as plt
 
 
 class Inference:
@@ -34,6 +32,7 @@ class Inference:
 
         pretrained_path = self.config.get('pretrained')
 
+        ### Load the Mask2Former model
         self.accelerator.print(f"Loading model: {pretrained_path}")
         if os.path.exists(pretrained_path):
             ckpt = torch.load(pretrained_path)
@@ -52,7 +51,7 @@ class Inference:
 
         self.plotter = Plotter(idx2label=self.idx2label, colormap=self.cmap)
         if config['show_extra']:
-            idx2label_extra = {k: k for k in range(255)} # increase if necessary
+            idx2label_extra = {k: k for k in range(255)}
             config_cmap = config.get('color_map_extra')
             if config_cmap is not None:
                 cmap_extra = ColorMap()
@@ -179,6 +178,7 @@ class Inference:
                 if key == 27:  # esc
                     break
 
+            # Free up memory
             if tta:
                 del augmented_predictions
             del prediction_post
@@ -218,7 +218,7 @@ class Inference:
 
             image = data['image_orig'][0]
             prediction = self.model(data['pixel_values'])
-            # print(i, data['image_path'])
+
             target_sizes = [list(pv.shape[1:]) for pv in data["pixel_values"]]
 
             if (tta := self.config.get('test_time_augmentation', False)) and (augmentations := data.get('augmentations', False)):
@@ -344,51 +344,6 @@ class Inference:
                 window_title = f"Label at ({x}, {y}): Out of bounds"
             cv2.setWindowTitle("Image", window_title)
 
-    @staticmethod
-    def save_softmax_as_images(tensor, folder_name="junk"):
-        """
-        Saves each layer of a tensor as an 8-bit image in a folder.
-
-        Args:
-            tensor (torch.Tensor): A tensor of shape [1, N, H, W] (softmax output).
-            folder_name (str): Directory name where images will be saved.
-        """
-        # Ensure tensor shape is [1, N, H, W]
-        if tensor.ndim != 4 or tensor.shape[0] != 1:
-            raise ValueError("Input tensor must have shape [1, N, H, W]")
-
-        # Create the output directory if it doesn't exist
-        if not os.path.exists(folder_name):
-            os.makedirs(folder_name, exist_ok=True)
-
-        # Remove the batch dimension
-        tensor = tensor.squeeze(0)  # Shape becomes [N, H, W]
-
-        # Loop through each layer and save as an image
-        for i in range(tensor.shape[0]):
-            layer = tensor[i]  # Shape [H, W]
-
-            # Normalize layer to range [0, 1]
-            layer = (layer - layer.min()) / (layer.max() - layer.min() + 1e-8)  # Normalize to [0, 1]
-
-            # Apply viridis colormap
-            colormap = plt.cm.viridis
-            layer_colored = colormap(layer.cpu().numpy())[:, :, :3]  # Extract RGB channels
-
-            # Convert to 8-bit image
-            layer_colored = (layer_colored * 255).astype(np.uint8)
-
-            # Convert to PIL image
-            image = Image.fromarray(layer_colored)
-
-            # Downscale the image to 360 pixels wide while preserving aspect ratio
-            width = 360
-            aspect_ratio = image.height / image.width
-            height = int(width * aspect_ratio)
-            image = image.resize((width, height), Image.ANTIALIAS)
-
-            # Save the image
-            image.save(os.path.join(folder_name, f"layer_{i:03d}.png"))
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Inference')

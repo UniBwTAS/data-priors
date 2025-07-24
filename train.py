@@ -6,7 +6,7 @@ from tqdm import tqdm
 from accelerate import Accelerator
 from copy import deepcopy
 import os
-from utils import profile, ENABLE_PROFILING, plot_confusion_matrix, Plotter, ColorMap, ModelEma, get_input_labels, format_duration
+from utils import profile, ENABLE_PROFILING, plot_confusion_matrix, Plotter, ColorMap, format_duration
 from glob import glob
 from evaluation import SegmentationEvaluator
 from tracker import DistributedTensorBoardSummaryWriter, CSVLogger
@@ -58,7 +58,6 @@ class TrainAgent:
         self.save_best = self.config["training_params"]['save_best']
         self.first_save = self.config["training_params"].get('first_epoch_save', 1)
         self.val_stats = {'val/loss': torch.inf, 'val/iou': 0}
-        self.hard_labels = True # because training with soft labels is deprecated
         self.start_time = 0
         self.gradclip = self.config.get('gradclip', False)
         if self.gradclip:
@@ -85,8 +84,8 @@ class TrainAgent:
         self.evaluator = SegmentationEvaluator(num_classes=len(self.id2label),
                                                device=self.accelerator.device,
                                                label_map=self.idx2label)
-        if source_dataset := config.get("source_dataset"):
-            self.accelerator.print(f"Target dataset: {source_dataset}")
+        if target_dataset := config.get("target_dataset"):
+            self.accelerator.print(f"Target dataset: {target_dataset}")
             self.target_evaluator = SegmentationEvaluator(num_classes=len(self.id2label),
                                                    device=self.accelerator.device,
                                                    label_map=self.idx2label)
@@ -105,10 +104,8 @@ class TrainAgent:
                     f"{pretrained_path} is not a local path. Loading pretrained model from Huggingface Hub.")
                 hf_model_config = AutoConfig.from_pretrained(self.config['pretrained'])
                 hf_model_config.update(model_config | {'id2label': self.id2label})
-                # labels = self.idx2label if self.config['model'] == 'segformer' else self.id2label
                 self.model = model.from_pretrained(
                     pretrained_path,
-                    # id2label=labels, # id2label must have no void class!
                     ignore_mismatched_sizes=True,
                     config=hf_model_config)
                 if self.config.get('resume'):
@@ -152,7 +149,7 @@ class TrainAgent:
             self.load_from_checkpoint('optimizer', ckpt)
             self.load_from_checkpoint('lr_scheduler', ckpt)
 
-        self.get_loss = self.model.get_loss
+        self.get_loss = self.model.get_loss_dict
 
         self.accelerator.print(f'Training from epoch {self.start}.')
 
@@ -161,10 +158,6 @@ class TrainAgent:
 
         self.optimizer = self.get_optimizer()
         self.scheduler = self.get_lr_scheduler()
-
-        if self.config.get('ema'):
-            # init EMA (teacher) model (deprecated)
-            self.ema_model = ModelEma(self.model, decay=0.999, device=self.device)
 
         # save copy of config
         config_name = 'config'
@@ -211,43 +204,21 @@ class TrainAgent:
             self.optimizer.zero_grad()
 
             pixel_values = sample["pixel_values"]
-
-            correction_mask = sample["correction_mask"]
             pixel_mask = sample["pixel_mask"]
 
             # Forward pass
             student_prediction = self.model(pixel_values, pixel_mask=pixel_mask, output_auxiliary_logits=True)
-            # Forward pass EMA model
-            if not self.hard_labels:
-                if self.config['ema']:
-                    with torch.inference_mode():
-                        teacher_prediction = self.ema_model(sample['image_affine'], pixel_mask=pixel_mask, output_auxiliary_logits=False)
-                    pre_labels = teacher_prediction
-                else:
-                    pre_labels = student_prediction
 
-                target_sizes = [list(pv.shape[1:]) for pv in pixel_values]
-                with torch.no_grad():
-                    prediction_post = self.post_process(pre_labels, target_sizes=target_sizes, return_softmax=True)
-                    corrected_predictions = prediction_post * correction_mask
-                    # get unique classes
-                    input_labels, class_labels = get_input_labels(corrected_predictions)
-            else:
-                input_labels = sample["hard_labels"]
-                class_labels = sample["class_labels"]
+            input_labels = sample["hard_labels"]
+            class_labels = sample["class_labels"]
 
-            if self.config['model'] in ['mask2former', 'soft_mask2former', 'mask2former_dinov2']:
-
-                # will have to go through each dataset and do a test training
-                loss = self.get_loss(
-                    masks_queries_logits=student_prediction.masks_queries_logits,
-                    class_queries_logits=student_prediction.class_queries_logits,
-                    mask_labels=input_labels,
-                    class_labels=class_labels,
-                    auxiliary_predictions=student_prediction.auxiliary_logits,
-                )
-            elif self.config['model'] == 'segformer':
-                loss = self.get_loss(student_prediction.logits, corrected_predictions)
+            loss = self.get_loss(
+                masks_queries_logits=student_prediction.masks_queries_logits,
+                class_queries_logits=student_prediction.class_queries_logits,
+                mask_labels=input_labels,
+                class_labels=class_labels,
+                auxiliary_predictions=student_prediction.auxiliary_logits,
+            )
 
             self.accelerator.backward(loss)
 
@@ -260,10 +231,6 @@ class TrainAgent:
 
             self.optimizer.step()
             self.scheduler.step()
-
-            if self.config['ema']:
-                # Update the EMA model parameters
-                self.ema_model.update(self.model)
 
             self.step += 1
             # end batch ------------------------------------------------------------------------------------
@@ -304,8 +271,6 @@ class TrainAgent:
 
             pixel_values = sample["pixel_values"]
             pixel_mask = sample["pixel_mask"]
-            correction_mask = sample["correction_mask"]
-            # class_labels = sample["class_labels"]
 
             # Forward pass
             prediction = self.model(pixel_values, pixel_mask=pixel_mask, output_auxiliary_logits=True)
@@ -313,46 +278,30 @@ class TrainAgent:
 
             prediction_post = self.post_process(prediction, target_sizes=target_sizes, return_softmax=True)
 
-            if not self.hard_labels:
-                corrected_predictions = prediction_post * correction_mask
-                input_labels, class_labels = get_input_labels(corrected_predictions)
-                # semi_soft_labels = get_semi_soft_labels(corrected_predictions, class_labels)
-            else:
-                input_labels = sample["hard_labels"]
-                class_labels = sample["class_labels"]
+            input_labels = sample["hard_labels"]
+            class_labels = sample["class_labels"]
 
-            if self.config['model'] in ['mask2former', 'soft_mask2former', 'mask2former_dinov2']:
-                loss = self.get_loss(
-                    masks_queries_logits=prediction.masks_queries_logits,
-                    class_queries_logits=prediction.class_queries_logits,
-                    mask_labels=input_labels,
-                    class_labels=class_labels,
-                    auxiliary_predictions=prediction.auxiliary_logits,
-                )
-
-            elif self.config['model'] == 'segformer':
-                loss = self.get_loss(prediction.logits, corrected_predictions.contiguous())
+            # if self.config['model'] in ['mask2former', 'soft_mask2former', 'mask2former_dinov2']:
+            loss = self.get_loss(
+                masks_queries_logits=prediction.masks_queries_logits,
+                class_queries_logits=prediction.class_queries_logits,
+                mask_labels=input_labels,
+                class_labels=class_labels,
+                auxiliary_predictions=prediction.auxiliary_logits,
+            )
 
             losses.append(loss)
 
             prediction_post = prediction_post / prediction_post.sum(dim=1, keepdim=True)
             hard_predictions = prediction_post.argmax(dim=1)
-            if not self.hard_labels:
-                corrected_predictions = corrected_predictions / corrected_predictions.sum(dim=1, keepdim=True)
-                hard_labels = corrected_predictions.argmax(dim=1)
-            else:
-                hard_labels = sample["hard_labels_2d"]
+            hard_labels = sample["hard_labels_2d"]
 
-            if not self.hard_labels:
-                valid_mask = pixel_mask * sample["ambiguity_map_bool"]
-            else:
-                valid_mask = pixel_mask
-            # what if all pixels are ambiguous?
+            valid_mask = pixel_mask
 
             self.evaluator.add_batch(ground_truth=hard_labels, predictions=hard_predictions, pixel_mask=valid_mask)
 
-            if source_dataset := self.config.get("source_dataset"):
-                target_indices = torch.tensor([s.lower() == source_dataset for s in sample["dataset"]])
+            if target_dataset := self.config.get("target_dataset"):
+                target_indices = torch.tensor([s.lower() == target_dataset for s in sample["dataset"]])
                 if len(target_indices) > 0:
                     hard_labels_target = hard_labels[target_indices]
                     hard_predictions_target = hard_predictions[target_indices]
@@ -399,7 +348,7 @@ class TrainAgent:
 
         self.evaluator.reset()
 
-        if self.config.get("source_dataset"):
+        if self.config.get("target_dataset"):
             # compute metrics for target dataset
 
             self.target_evaluator.compute_iou()
@@ -523,7 +472,7 @@ class TrainAgent:
     def get_optimizer(self):
         """
         This function is used to initialize the optimizer with the parameters
-        specified in the configuration file
+        specified in the configuration file, and avoids applying weight decay to bias terms.
         """
         optimizer_config = self.config['optimizer']
         freeze_backbone = optimizer_config.get('freeze_backbone', False)
@@ -531,15 +480,25 @@ class TrainAgent:
 
         self.accelerator.print("Optimizer:", optim_name)
 
+        def split_decay_params(params):
+            decay, no_decay = [], []
+            for name, param in params:
+                if not param.requires_grad:
+                    continue
+                if name.endswith(".bias") or "norm" in name.lower():
+                    no_decay.append(param)
+                else:
+                    decay.append(param)
+            return decay, no_decay
+
         if 'encoder_lr' in optimizer_config[optim_name].keys() and not freeze_backbone:
-            encoder_params = []
-            decoder_params = []
+            encoder_named_params = []
+            decoder_named_params = []
             for name, param in self.model.named_parameters():
-                if param.requires_grad:
-                    if name.startswith("model.pixel_level_module.encoder"):
-                        encoder_params.append(param)
-                    else:
-                        decoder_params.append(param)
+                if name.startswith("model.pixel_level_module.encoder"):
+                    encoder_named_params.append((name, param))
+                else:
+                    decoder_named_params.append((name, param))
 
             encoder_lr = optimizer_config[optim_name].pop('encoder_lr')
             decoder_lr = optimizer_config[optim_name].pop('lr')
@@ -547,20 +506,38 @@ class TrainAgent:
             self.accelerator.print("Encoder LR:", encoder_lr)
             self.accelerator.print("Decoder LR:", decoder_lr)
 
+            encoder_decay, encoder_no_decay = split_decay_params(encoder_named_params)
+            decoder_decay, decoder_no_decay = split_decay_params(decoder_named_params)
+
             optimizer_params = [
-                {'params': encoder_params, 'lr': encoder_lr},  # Adjust the LR for encoder
-                {'params': decoder_params, 'lr': decoder_lr}  # Other parameters with default LR
+                {'params': encoder_decay, 'lr': encoder_lr,
+                 'weight_decay': optimizer_config[optim_name].get('weight_decay', 0.0)},
+                {'params': encoder_no_decay, 'lr': encoder_lr, 'weight_decay': 0.0},
+                {'params': decoder_decay, 'lr': decoder_lr,
+                 'weight_decay': optimizer_config[optim_name].get('weight_decay', 0.0)},
+                {'params': decoder_no_decay, 'lr': decoder_lr, 'weight_decay': 0.0},
             ]
+            weight_decay = optimizer_config[optim_name].pop('weight_decay', 0.0)
             optimizer = getattr(torch.optim, optim_name)(optimizer_params, **optimizer_config[optim_name])
             optimizer_config[optim_name]['encoder_lr'] = encoder_lr
             optimizer_config[optim_name]['lr'] = decoder_lr
+            optimizer_config[optim_name]['weight_decay'] = weight_decay
         else:
             if freeze_backbone:
                 self.accelerator.print("Skipping encoder LR setting because backbone is frozen.")
-            optimizer_params = self.model.parameters()
+
+            named_params = list(self.model.named_parameters())
+            decay, no_decay = split_decay_params(named_params)
+
+            weight_decay = optimizer_config[optim_name].pop('weight_decay', 0.0)
+            optimizer_params = [
+                {'params': decay, 'weight_decay': weight_decay},
+                {'params': no_decay, 'weight_decay': 0.0},
+            ]
             if 'encoder_lr' in optimizer_config[optim_name].keys():
                 optimizer_config[optim_name].pop('encoder_lr')
             optimizer = getattr(torch.optim, optim_name)(optimizer_params, **optimizer_config[optim_name])
+            optimizer_config[optim_name]['weight_decay'] = weight_decay
 
         return optimizer
 
@@ -718,8 +695,7 @@ def main(args):
         resume_training = config.get('resume', False) and config.get('pretrained', False)
         exist_ok = resume_training
         if os.environ.get('LOCAL_RANK', '0') == '0':
-            # os.makedirs(project_dir, exist_ok=exist_ok)
-            os.makedirs(project_dir, exist_ok=True)
+            os.makedirs(project_dir, exist_ok=exist_ok)
             print(f"Project directory: {project_dir}")
 
     TA = TrainAgent(config, project_dir, args.exper_name)
@@ -739,6 +715,3 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     main(args)
-
-# TODO: variable val images sizes + pre-train on pseudo-labels only, use target dataset as validation set, finetune on target dataset
-# TODO: fix wilddash/mv val

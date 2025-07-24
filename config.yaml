@@ -4,8 +4,8 @@ dataset: [cityscapes, mapillaryvistas] # list here all the datasets that are inv
 
 seg_task: semantic                     # semantic is currently the only option
 size: base                             # large, base
-source_dataset: goose                  # dataset to perform validation on
-validation_datasets: [goose]           # validation datasets (usually source dataset + wilddash)
+target_dataset: goose                  # dataset to perform validation on
+validation_datasets: [goose]           # validation datasets (usually target dataset + wilddash)
 master_labels: master_labels_offroad   # master_labels_cityscapes, master_labels_offroad, master_labels_mapillary (ontology mapping)
 train_with_val: [rellis3d, tas500, yamaha, freiburgforest, cityscapes] # merge train+val to new train set
 pseudo_labels_root: /mnt/beegfs/ssd/lrt81/datasets/generated_labels/AdamW_goose_val_ft
