@@ -52,7 +52,8 @@ $ tensorboard --logdir experiments/<experiment_name>/logs
 ### 2. Ontology mapping
 
 Before you can generate pseudo-labels with priors, you need to define an ontology mapping between target and extra datasets.
-You can find examples in `datasets/<dataset_name>/lists/master_labels_<source_dataset>.csv`
+You can find plenty example mappings in `datasets/<dataset_name>/lists/master_labels_<source_dataset>.csv`.
+For a full explanation, see the [datasets README](datasets/README.md).
 
 ### 3. Generate pseudo-labels
 Generate pseudo-labels using dataset priors.
@@ -62,12 +63,12 @@ $ accelerate launch inference.py
 ```
 
 ### 4. Train on the compound dataset
-Now that you have generated labels with priors
+Now that you have generated labels with priors, you can adjust the config.yaml to include the pseudo-labels.
 ```
 $ accelerate launch train.py --config config.yaml --exper_name <experiment_name>
 ```
 
-## Inference
+## Inference / Pseudo-label generation
 
 Inference is done using the same script as pseudo-label generation.
 Adjust the config_inference.yaml to save or display images with or w/o priors.
@@ -75,9 +76,11 @@ Adjust the config_inference.yaml to save or display images with or w/o priors.
 $ accelerate launch inference.py
 ```
 
+## Q&A
 
-## TODOs
+#### I have trained a model using a different framework and would only like to do some pseudo-labeling. How do I do that?
+Currently, this repository only supports Huggingface's Mask2Former.
+If you would like to implement your own model, you will have to adjust the model loading part and the handling of the model output up to the softmax in `inference.py`.
 
-- [x] Publish weights
-- [x] Simpler config files (too many legacy parameters)
-- [ ] Code cleanup, remove legacy code
+#### How do I add another dataset?
+You must add a Dataset class to `DatasetClasses.py` and make it available in the `get_dataset` method in `DataLoader.py`.
